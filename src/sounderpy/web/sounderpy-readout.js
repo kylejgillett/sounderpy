@@ -251,9 +251,11 @@ export class SounderPyReadout {
     // capture phase: the readout's arrow keys don't also pan a zoomable view around the image
     on(document, "keydown", (e) => this._onKey(e), true);
     on(img, "load", () => this._layout());
+    on(window, "resize", () => this._layout()); // also a new pixel density, e.g. moved to another screen
     this._resize = new ResizeObserver(() => this._layout());
     this._resize.observe(img);
-    // an image zoomed or panned with a CSS transform (e.g. in a zoomable viewer) takes the layer with it
+    if (img.offsetParent) this._resize.observe(img.offsetParent);
+    // an image zoomed or panned with a CSS transform (e.g. in a zoomable viewer): the layer follows (_layout)
     this._restyle = new MutationObserver(() => this._followTransform());
     this._restyle.observe(img, { attributes: true, attributeFilter: ["style", "class"] });
 
@@ -477,7 +479,6 @@ export class SounderPyReadout {
   destroy() {
     this._resize.disconnect();
     this._restyle.disconnect();
-    cancelAnimationFrame(this._frame);
     for (const [target, type, fn, opts] of this._listeners) target.removeEventListener(type, fn, opts);
     this.layer.remove();
     this.tip.remove();
@@ -525,35 +526,41 @@ export class SounderPyReadout {
     return out;
   }
 
+  // The layer covers the part of the image that's on screen, at screen size, and is never CSS-transformed itself:
+  // the image's zoom and pan go into the drawing (this._view). A layer that copied the image's transform was a
+  // canvas up to ~5000 px wide under scale(4); on some graphics drivers it was then drawn unzoomed, off the plot.
   _layout() {
-    const img = this.img, w = img.offsetWidth, h = img.offsetHeight;
-    Object.assign(this.layer.style, { left: img.offsetLeft + "px", top: img.offsetTop + "px", width: w + "px", height: h + "px" });
-    this._copyTransform();
-    // drawn at the zoom it's shown at (and the screen's pixel density), up to about 16 megapixels
-    const zoom = w ? this.img.getBoundingClientRect().width / w : 1;
-    const res = Math.min((window.devicePixelRatio || 1) * Math.max(zoom, 1), Math.sqrt(16e6 / Math.max(w * h, 1)));
-    this._res = res;
-    this.layer.width = Math.max(1, Math.round(w * res));
-    this.layer.height = Math.max(1, Math.round(h * res));
+    const img = this.img, parent = this.layer.offsetParent || img.offsetParent;
+    const r = img.getBoundingClientRect();
+    let area = { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, origin = [0, 0], f = 1;
+    if (parent) {
+      // the layer is placed in its parent's own pixels: f converts screen pixels to them if the parent is scaled
+      const p = parent.getBoundingClientRect();
+      f = parent.offsetWidth && p.width ? p.width / parent.offsetWidth : 1;
+      const left = p.left + parent.clientLeft * f, top = p.top + parent.clientTop * f;
+      origin = [left - parent.scrollLeft * f, top - parent.scrollTop * f];
+      // a parent that clips the image (a zoomable viewer) clips the layer too
+      if (getComputedStyle(parent).overflow !== "visible") {
+        area = { left: Math.max(area.left, left), top: Math.max(area.top, top),
+          right: Math.min(area.right, left + parent.clientWidth * f), bottom: Math.min(area.bottom, top + parent.clientHeight * f) };
+      }
+    }
+    const w = Math.max(0, area.right - area.left), h = Math.max(0, area.bottom - area.top);
+    Object.assign(this.layer.style, { left: `${(area.left - origin[0]) / f}px`, top: `${(area.top - origin[1]) / f}px`,
+      width: `${w / f}px`, height: `${h / f}px`, transform: "", transformOrigin: "" });
+    // at the screen's pixel density, up to about 16 megapixels
+    const res = Math.min(window.devicePixelRatio || 1, Math.sqrt(16e6 / Math.max(w * h, 1)));
+    const cw = Math.max(1, Math.round(w * res)), ch = Math.max(1, Math.round(h * res));
+    if (this.layer.width !== cw) this.layer.width = cw;
+    if (this.layer.height !== ch) this.layer.height = ch;
+    // image pixels -> layer pixels
+    this._view = { s: (r.width / this.ro.image.width) * res, x: (r.left - area.left) * res, y: (r.top - area.top) * res };
     this._draw();
   }
 
-  _copyTransform() {
-    const style = getComputedStyle(this.img);
-    this.layer.style.transform = style.transform === "none" ? "" : style.transform;
-    this.layer.style.transformOrigin = style.transformOrigin;
-  }
-
   _followTransform() {
-    this._copyTransform();
+    this._layout();
     if (this.mark) this._placeCard();
-    // sharpen once the zoom settles
-    cancelAnimationFrame(this._frame);
-    this._frame = requestAnimationFrame(() => {
-      const w = this.img.offsetWidth, zoom = w ? this.img.getBoundingClientRect().width / w : 1;
-      const want = Math.min((window.devicePixelRatio || 1) * Math.max(zoom, 1), Math.sqrt(16e6 / Math.max(w * this.img.offsetHeight, 1)));
-      if (Math.abs(want - (this._res || 0)) / want > 0.15) this._layout();
-    });
   }
 
   // ------------------------------------------------------------------------------------------------
@@ -1699,11 +1706,11 @@ export class SounderPyReadout {
   // ------------------------------------------------------------------------------------------------
   _draw() {
     if (!this.ro) return;
-    const ctx = this.ctx, s = this._scale * (this._res || window.devicePixelRatio || 1);
+    const ctx = this.ctx, v = this._view, s = v?.s;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.layer.width, this.layer.height);
     if (!Number.isFinite(s) || s <= 0) return;
-    ctx.setTransform(s, 0, 0, s, 0, 0);
+    ctx.setTransform(s, 0, 0, s, v.x, v.y);
 
     if (this.options.clouds) this._drawClouds(ctx);
     if (this.editing || this.isEdited()) this._drawEdits(ctx);
