@@ -555,7 +555,22 @@ export class SounderPyReadout {
     if (this.layer.height !== ch) this.layer.height = ch;
     // image pixels -> layer pixels
     this._view = { s: (r.width / this.ro.image.width) * res, x: (r.left - area.left) * res, y: (r.top - area.top) * res };
-    this._draw();
+    this._placed = this._placement();
+    this._laying = true;
+    try { this._draw(); } finally { this._laying = false; }
+  }
+
+  // where the image and the layer's parent are on screen, and the pixel density: _draw lays the layer out again when
+  // this has changed. The observers above usually do that first, but a zoom that slips past them (seen on a Windows
+  // Chrome) otherwise left the drawing at an old zoom until the next redraw.
+  _placement() {
+    const r = this.img.getBoundingClientRect(), p = (this.layer.offsetParent || this.img.offsetParent)?.getBoundingClientRect();
+    return [r.left, r.top, r.width, r.height, p?.left ?? 0, p?.top ?? 0, p?.width ?? 0, p?.height ?? 0, window.devicePixelRatio || 1];
+  }
+
+  _moved() {
+    const now = this._placement(), was = this._placed;
+    return !was || now.some((v, i) => Math.abs(v - was[i]) > 0.01);
   }
 
   _followTransform() {
@@ -1706,6 +1721,7 @@ export class SounderPyReadout {
   // ------------------------------------------------------------------------------------------------
   _draw() {
     if (!this.ro) return;
+    if (!this._laying && this._moved()) { this._layout(); return; } // _layout draws once it's placed
     const ctx = this.ctx, v = this._view, s = v?.s;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.layer.width, this.layer.height);
