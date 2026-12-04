@@ -174,3 +174,34 @@ test("arrow keys step the readout, and an unpinned parcel, one level at a time",
   v.mark = null; v.hover = { panel: "skewt", lp: v.lp[3] };
   assert.equal(key("ArrowUp"), false, "keys: false leaves arrow keys to the page");
 });
+
+test("a layer or parcel carried to another profile on the same panels keeps its pressures", () => {
+  const v = view(), lp850 = Math.log10(850), lp500 = Math.log10(500);
+  const layer = { kind: "layer", panel: "skewt", z0: v._zAtLp(lp850), z1: v._zAtLp(lp500) };
+  const parcel = { kind: "parcel", i: 5, picked: true };
+  const measure = { kind: "measure", panel: "skewt", a: [1, 2], b: [3, 4] };
+  const kept = [layer, parcel, measure].map((m) => v._markPressures(m));
+  // another profile: the same pressures, every height 200 m higher
+  const other = structuredClone(READOUT);
+  other.profile.z_agl = other.profile.z_agl.map((z) => (z == null ? z : z + 200));
+  const [l, p, m] = kept.map((k) => viewOf(other)._markOnProfile(k));
+  close(l.z0, layer.z0 + 200, 1e-6, "layer bottom");
+  close(l.z1, layer.z1 + 200, 1e-6, "layer top");
+  assert.equal(p.i, 5, "the parcel starts at the same level");
+  assert.deepEqual(m, measure, "a measurement stays where it is");
+  // a layer on a 0-3 km panel is tied to that figure's panel, so it isn't carried
+  assert.equal(v._markPressures({ kind: "layer", panel: {}, z0: 0, z1: 1000 }), null);
+});
+
+test("a composite's table rows: the row under the pointer, and the highlight color", () => {
+  const rows = [[10, 100, 500, 120], [10, 120, 500, 140]];
+  const v = viewOf({ ...READOUT, table_rows: rows, line: { letter: "B", color: "#123456", row: 1 } });
+  assert.equal(v._rowAt(20, 110), 0);
+  assert.equal(v._rowAt(20, 130), 1);
+  assert.equal(v._rowAt(600, 110), null, "beside the table");
+  assert.equal(view()._rowAt(20, 110), null, "a figure without table rows");
+  v.options.highlight = true;
+  assert.equal(v._highlightColor(), "#123456", "the profile's line color");
+  v.options.highlight = "#abcdef";
+  assert.equal(v._highlightColor(), "#abcdef", "a color given");
+});

@@ -197,6 +197,11 @@ export class SounderPyReadout {
    * @param {number} [options.touchOffset=0] on touch screens, read this many screen pixels above a dragging finger,
    *   which would otherwise cover the point; the offset grows from zero as the finger moves, so a plain tap reads
    *   where it lands. Not used while drawing or editing
+   * @param {boolean|string} [options.highlight=false] fade the skew-t and hodograph a little and draw this profile's
+   *   temperature, dewpoint and hodograph over them, in a color (true: the readout's `line.color`, else magenta). For
+   *   a figure with several profiles on it, e.g. a composite, to show which one is read
+   * @param {(row: number) => void} [options.onPickRow] called with a composite table row's index when it's clicked or
+   *   tapped (rows from the readout's `table_rows`, which the web app's composite readouts add)
    * @param {boolean} [options.cursor=true] add the temperature (skew-t) or wind (hodograph) under the pointer
    * @param {string[]} [options.parts] what responds to the pointer: "skewt", "hodograph", "panels" (the 0-3 km panels),
    *   and "params" (values in the tables). Default is all four
@@ -245,9 +250,21 @@ export class SounderPyReadout {
     on(this.layer, "pointerdown", (e) => this._onDown(e));
     on(this.layer, "pointerup", (e) => { this._touches.delete(e.pointerId); this._onUp(e); });
     on(this.layer, "pointercancel", (e) => { this._touches.delete(e.pointerId); this._onUp(e); });
-    on(this.layer, "pointerleave", (e) => { if (!this.drag && e.pointerType === "mouse") this._setHover(null); });
+    on(this.layer, "pointerleave", (e) => { if (!this.drag && e.pointerType === "mouse") { this._rowHover = null; this._setHover(null); } });
     // with a tool on, clicks belong to the tool (not, say, a link or button around the image)
     on(this.layer, "click", (e) => { if (this.tool !== "inspect") { e.preventDefault(); e.stopPropagation(); } });
+    // a composite's table row, pressed and let go without moving (not a pan): read that profile. The release is
+    // watched on the window, as a zoomable view around the image may have captured the pointer to pan
+    on(this.layer, "pointerdown", (e) => {
+      const row = this.options.onPickRow && this.tool !== "draw" && !this.editing ? this._rowAt(...this._eventPx(e)) : null;
+      this._rowPress = row == null ? null : { row, x: e.clientX, y: e.clientY, id: e.pointerId };
+    });
+    on(window, "pointerup", (e) => {
+      const press = this._rowPress;
+      this._rowPress = null;
+      if (!press || press.id !== e.pointerId || this._touches.size || Math.hypot(e.clientX - press.x, e.clientY - press.y) > 6) return;
+      this.options.onPickRow(press.row);
+    });
     // capture phase: the readout's arrow keys don't also pan a zoomable view around the image
     on(document, "keydown", (e) => this._onKey(e), true);
     on(img, "load", () => this._layout());
@@ -269,9 +286,14 @@ export class SounderPyReadout {
   // public API
   // ------------------------------------------------------------------------------------------------
 
-  /** Swap in a new readout, e.g. after the server redraws the figure. Clears edits. */
-  update(readout) {
+  /**
+   * Swap in a new readout, e.g. after the server redraws the figure. Clears edits. With keepMark, a layer, parcel,
+   * precipitation trace, measurement or storm motion on the plot stays and is read on the new profile (e.g. another
+   * profile of the same composite, on the same panels): layers and parcels keep their pressures.
+   */
+  update(readout, { keepMark = false } = {}) {
     if (!readout || readout.format !== FORMAT) throw new Error("That isn't a SounderPy readout file.");
+    const kept = keepMark && this.ro && this.mark && !this.marking ? this._markPressures(this.mark) : null;
     if (readout.version > VERSION) console.warn(`SounderPy readout: file version ${readout.version} is newer than this script (${VERSION}); update sounderpy-readout.js.`);
     this.ro = readout;
     const P = readout.profile;
@@ -288,8 +310,10 @@ export class SounderPyReadout {
     // drawings stay on a redrawn figure of the same size (e.g. light to dark); a new layout clears them
     if (this._size && (this._size[0] !== readout.image.width || this._size[1] !== readout.image.height)) this.drawings = [];
     this._size = [readout.image.width, readout.image.height];
+    if (kept) this.mark = this._markOnProfile(kept);
     this._layout();
     this._renderLevels();
+    if (kept) this.options.onMark?.(this.getMark());
   }
 
   /** True while dragging edits the profile. */
@@ -415,6 +439,12 @@ export class SounderPyReadout {
     for (const key of ["temperature", "height", "wind"]) if (units[key]) this.options[key] = units[key];
     if (this.ro) this._draw();
     this._renderLevels();
+  }
+
+  /** Highlight this profile on the figure (see options.highlight): true, a color, or false. */
+  setHighlight(on) {
+    this.options.highlight = on;
+    if (this.ro) this._draw();
   }
 
   /** Shade cloud layers (RH ≥ 90%, over ice below 0 °C) on the skew-t, and list them in the panel. */
@@ -593,6 +623,27 @@ export class SounderPyReadout {
     return null;
   }
 
+  // a mark with its profile-bound parts (heights, level index) as pressures, to carry to another profile
+  _markPressures(m) {
+    if (m.kind === "layer") return m.panel === "skewt" ? { ...m, lp0: this._lpAtHeight(m.z0), lp1: this._lpAtHeight(m.z1) } : null;
+    if (m.kind === "parcel") return { ...m, lp: this.lp[m.i] };
+    return { ...m };
+  }
+  _markOnProfile(m) {
+    if (m.kind === "layer") {
+      const z0 = m.lp0 == null ? null : this._zAtLp(m.lp0), z1 = m.lp1 == null ? null : this._zAtLp(m.lp1);
+      if (z0 == null || z1 == null) return null;
+      const { lp0, lp1, ...rest } = m;
+      return { ...rest, z0: this._clampZ(z0), z1: this._clampZ(z1) };
+    }
+    if (m.kind === "parcel") {
+      const { lp, ...rest } = m;
+      const i = lp == null ? null : this._levelNear(lp);
+      return i == null ? null : { ...rest, i };
+    }
+    return m;
+  }
+
   _zAtLp(lp) { return this._interp(this.ro.profile.z_agl, lp); }
   _panelY(panel, z) { return this._fwd(panel.transform, 0, z)[1]; }
   _panelZ(panel, x, y) { return this._inv(panel.transform, x, y)[1]; }
@@ -670,7 +721,11 @@ export class SounderPyReadout {
       if (this.mark) { this.mark = null; this._draw(); }
     }
     this._setHover(this._hoverAt(x, y));
-    this.layer.style.cursor = this.editing && this._hit(x, y) ? "grab" : "crosshair";
+    // a composite's other table rows can be clicked to read that profile (options.onPickRow)
+    let row = this.options.onPickRow && !this.editing ? this._rowAt(x, y) : null;
+    if (row === this.ro.line?.row) row = null;
+    if (row !== (this._rowHover ?? null)) { this._rowHover = row; this._draw(); }
+    this.layer.style.cursor = this.editing && this._hit(x, y) ? "grab" : row != null ? "pointer" : "crosshair";
   }
 
   _hoverAt(x, y) {
@@ -1728,6 +1783,7 @@ export class SounderPyReadout {
     if (!Number.isFinite(s) || s <= 0) return;
     ctx.setTransform(s, 0, 0, s, v.x, v.y);
 
+    if (this.options.highlight && !this.editing && !this.isEdited()) this._drawHighlight(ctx);
     if (this.options.clouds) this._drawClouds(ctx);
     if (this.editing || this.isEdited()) this._drawEdits(ctx);
     if (this.mark) this._drawMark(ctx);
@@ -1744,6 +1800,8 @@ export class SounderPyReadout {
     if (!lvl) { this.tip.style.display = "none"; return; }
     const S = this.ro.panels.skewt, H = this.ro.panels.hodograph;
     const ink = this.ro.dark ? "rgba(255,255,255,0.75)" : "rgba(0,0,0,0.7)";
+    // a highlighted profile's dots are in its own color
+    const lit = this.options.highlight ? this._highlightColor() : null;
 
     if (S) {
       const [, y] = this._fwd(S.transform, 0, this.hover.lp);
@@ -1751,12 +1809,12 @@ export class SounderPyReadout {
         ctx.strokeStyle = ink; ctx.lineWidth = 1.5; ctx.setLineDash([8, 6]);
         ctx.beginPath(); ctx.moveTo(S.bbox[0], y); ctx.lineTo(S.bbox[2], y); ctx.stroke();
         ctx.setLineDash([]);
-        this._dot(ctx, this._fwd(S.transform, lvl.T, this.hover.lp), "#e01b24");
-        if (lvl.Td != null) this._dot(ctx, this._fwd(S.transform, lvl.Td, this.hover.lp), "#1a9e2c");
+        this._dot(ctx, this._fwd(S.transform, lvl.T, this.hover.lp), lit ?? "#e01b24");
+        if (lvl.Td != null) this._dot(ctx, this._fwd(S.transform, lvl.Td, this.hover.lp), lit ?? "#1a9e2c");
       });
     }
     if (H && lvl.u != null && lvl.z_agl != null && lvl.z_agl <= H.max_height) {
-      this._clip(ctx, H.bbox, () => this._dot(ctx, this._hodoPx(lvl.u, lvl.v), "#7b2cbf", 9));
+      this._clip(ctx, H.bbox, () => this._dot(ctx, this._hodoPx(lvl.u, lvl.v), lit ?? "#7b2cbf", 9));
     }
     this._showTip(lvl);
   }
@@ -1900,6 +1958,62 @@ export class SounderPyReadout {
         if (this.editing) pts.forEach((pt) => this._dot(ctx, pt, "#ff1f8f", 5));
       });
     }
+  }
+
+  // the profile's own lines, over a lightly faded figure, outlined so they stand out from lines of the same color
+  _drawHighlight(ctx) {
+    const S = this.ro.panels.skewt, H = this.ro.panels.hodograph;
+    const color = this._highlightColor();
+    // the rest of the figure recedes; the profile is drawn over it, with a thin edge to part it from the rest
+    const edge = this.ro.dark ? "rgba(0, 0, 0, 0.8)" : "rgba(255, 255, 255, 0.85)";
+    const veil = this.ro.dark ? "rgba(0, 0, 0, 0.5)" : "rgba(255, 255, 255, 0.55)";
+    ctx.fillStyle = veil;
+    for (const P of [S, H]) if (P) ctx.fillRect(P.bbox[0], P.bbox[1], P.bbox[2] - P.bbox[0], P.bbox[3] - P.bbox[1]);
+    // a composite's table (the web app's readouts add table_rows): the other rows recede; this one gets a faint
+    // tint and a bar in its color at the left
+    const rows = this.ro.table_rows, mine = this.ro.line?.row;
+    if (Array.isArray(rows) && rows[mine]) {
+      rows.forEach((r, i) => { if (i !== mine) ctx.fillRect(r[0], r[1], r[2] - r[0], r[3] - r[1]); });
+      const [x0, y0, x1, y1] = rows[mine];
+      ctx.save();
+      ctx.globalAlpha = 0.08; ctx.fillStyle = color; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      ctx.globalAlpha = 1; ctx.fillRect(x0, y0 + 2, 3, y1 - y0 - 4);
+      ctx.restore();
+      // a row under the pointer, which a click reads (see _onMove)
+      const hover = this._rowHover !== mine ? rows[this._rowHover] : null;
+      if (hover) {
+        ctx.fillStyle = this.ro.dark ? "rgba(255, 255, 255, 0.06)" : "rgba(0, 0, 0, 0.05)";
+        ctx.fillRect(hover[0], hover[1], hover[2] - hover[0], hover[3] - hover[1]);
+      }
+    }
+    // a faint glow in the line's color under the edge, then the line
+    const trace = (pts) => {
+      ctx.save(); ctx.shadowColor = color; ctx.shadowBlur = 1.5;
+      this._line(ctx, pts, edge, [], 8);
+      ctx.restore();
+      this._line(ctx, pts, color, [], 5.5);
+    };
+    if (S) this._clip(ctx, S.bbox, () => {
+      for (const field of ["T", "Td"]) trace(this.original[field].map((t, i) => (t == null ? null : this._skewPx(t, i))));
+    });
+    if (H) this._clip(ctx, H.bbox, () => {
+      const tr = this.ro.hodograph_trace;
+      trace(tr ? tr.u.map((u, i) => (tr.z_agl[i] <= H.max_height ? this._hodoPx(u, tr.v[i]) : null))
+        : this._hodoLevels().map((i) => this._hodoPx(this.original.u[i], this.original.v[i])));
+    });
+  }
+
+  // which composite table row (see options.onPickRow) is at image pixel (x, y), or null
+  _rowAt(x, y) {
+    const rows = this.ro?.table_rows;
+    if (!Array.isArray(rows)) return null;
+    const i = rows.findIndex((r) => this._in(r, x, y));
+    return i < 0 ? null : i;
+  }
+
+  _highlightColor() {
+    const h = this.options.highlight;
+    return typeof h === "string" ? h : this.ro.line?.color ?? "#ff1f8f";
   }
 
   _clip(ctx, b, draw) {
