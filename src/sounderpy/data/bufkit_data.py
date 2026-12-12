@@ -48,6 +48,51 @@ BUFKIT_TIMEOUT = 10
 #######################
 # BUFKIT MODEL FORECAST DATA
 #########################################################################
+# a lowest model level within this many meters of the ground is the surface level itself (GFS files)
+BUFKIT_SFC_SAME_LEVEL_M = 2
+# the surface pressure may be at most this far (hPa) above the lowest model level's pressure
+BUFKIT_SFC_MAX_DP = 15
+
+
+def _bufkit_number(token):
+    # float from a BUFKIT value; NaN when missing (-9999) or unreadable
+    try:
+        value = float(token.strip("'"))
+    except ValueError:
+        return np.nan
+    return np.nan if value <= -9000 else value
+
+
+def _bufkit_surface_table(buf_file):
+    # the hourly surface table at the end of a BUFKIT file: {'YYMMDD/HHMM': {column: value}},
+    # with the model's surface pressure (PRES), 2 m temperature & dewpoint (T2MS, TD2M), 10 m wind
+    # (UWND, VWND; m/s), precipitation, clouds, etc. Missing values are NaN. {} when there is no table
+    start = next((i for i, line in enumerate(buf_file) if 'YYMMDD/HHMM' in line), None)
+    if start is None:
+        return {}
+    tokens = ' '.join(buf_file[start:]).split()
+    # the column names end where the first row (a station number) begins
+    n_cols = next((i for i, token in enumerate(tokens) if not np.isnan(_bufkit_number(token))), len(tokens))
+    headers, values = tokens[:n_cols], tokens[n_cols:]
+    table = {}
+    for i in range(0, len(values) - n_cols + 1, n_cols):
+        row = dict(zip(headers, values[i:i + n_cols]))
+        if '/' not in row.get('YYMMDD/HHMM', ''):
+            break
+        table[row['YYMMDD/HHMM'].strip("'")] = {name: _bufkit_number(value) for name, value in row.items()
+                                                 if name not in ('STN', 'YYMMDD/HHMM')}
+    return table
+
+
+def _bufkit_site_elevation(buf_file):
+    # the model's terrain height at the site (SELV, m), or None
+    for line in buf_file:
+        if 'SELV = ' in line:
+            value = _bufkit_number(line.split('SELV = ')[1].split()[0])
+            return None if np.isnan(value) else value
+    return None
+
+
 def _bufkit_run_time(buf_file):
     # model run time from the first 'TIME = ' line of a BUFKIT file
     for line in buf_file:
@@ -208,6 +253,8 @@ def fetch_bufkit(model, station, fcst_hour, run_year, run_month, run_day, run_ho
         # SET UP DATE / TIME OBJECTS FROM THE BUFKIT FILE
         run_time = buf_file[4][buf_file[4].index('TIME') + 7:(buf_file[4].index('TIME') + 9) + 9]
         run_dt = datetime(int(f'20{run_time[0:2]}'), int(run_time[2:4]), int(run_time[4:6]), int(run_time[7:9]))
+        sfc_table = _bufkit_surface_table(buf_file)
+        sfc_elev = _bufkit_site_elevation(buf_file)
         hr_deltas = {
             'gfs': [1, 180], 'hrrr': [1, 48], 'rrfs': [1, 84],
             'rap': [1, 51], 'nam': [1, 48],
@@ -350,6 +397,30 @@ def fetch_bufkit(model, station, fcst_hour, run_year, run_month, run_day, run_ho
                     ws.append(float(level_list[i][6]))
                     wd.append(float(level_list[i][5]))
                     omega.append(float(level_list[i][7]))
+
+
+            # START THE PROFILE AT THE MODEL'S SURFACE
+            # The sounding levels are model levels: the lowest is ~10 m (HRRR, RAP, RRFS) or ~20 m (NAM) above
+            # ground, so the surface pressure and 2 m temperature & dewpoint in the file's surface table go
+            # underneath as a surface level, the way an observed sounding starts with the surface observation.
+            # That level keeps the lowest model level's wind: the table's 10 m wind is a separate diagnostic
+            # that is often stronger than the model level beside it, which would put a false kink at the
+            # bottom of the hodograph. GFS files already put their lowest level at the ground, but with the
+            # lowest model level's temperature & dewpoint, so only those two are replaced there.
+            row = sfc_table.get(fct_dt.strftime('%y%m%d/%H%M'))
+            if row and sfc_elev is not None and p:
+                sfc = [row.get(name, np.nan) for name in ('PRES', 'T2MS', 'TD2M')]
+                sfc_p, sfc_T, sfc_Td = sfc
+                if not np.isnan([sfc_T, sfc_Td]).any() and z[0] - sfc_elev <= BUFKIT_SFC_SAME_LEVEL_M:
+                    T[0], Td[0] = sfc_T, min(sfc_Td, sfc_T)
+                elif not np.isnan(sfc).any() and 0 < sfc_p - p[0] <= BUFKIT_SFC_MAX_DP and sfc_elev < z[0]:
+                    p.insert(0, sfc_p)
+                    z.insert(0, sfc_elev)
+                    T.insert(0, sfc_T)
+                    Td.insert(0, min(sfc_Td, sfc_T))
+                    ws.insert(0, ws[0])
+                    wd.insert(0, wd[0])
+                    omega.insert(0, omega[0])
 
 
             # CALCULATE U AND V COMPONENTS

@@ -67,6 +67,35 @@ def test_get_bufkit_data_forwards_arguments(monkeypatch):
     assert calls == [("hrrr", "KOUN", 3, "2024", "05", "21", "00", True, True, True)]
 
 
+def test_bufkit_surface_table_is_read_by_valid_time():
+    from sounderpy.data.bufkit_data import _bufkit_surface_table, _bufkit_site_elevation
+
+    buf_file = [
+        "STID = KBIS STNM = 727640 TIME = 261212/2000",
+        "SLAT = 46.77 SLON = -100.75 SELV = 502",
+        "STIM = 0",
+        "",
+        "PRES TMPC TMWC DWPC THTE DRCT SKNT OMEG",
+        "CFRL HGHT",
+        "947.10 -2.26 -5.09 -11.88 279.89 289.34 19.36 -0.40",
+        "0.00 509.54",
+        "STN YYMMDD/HHMM PMSL PRES SKTC STC1 SNFL WTNS",
+        "P01M C01M T2MS TD2M",
+        "727640 261212/2000 1009.20 948.00 -0.46 272.70 -9999.00 8.00",
+        "-9999.00 -9999.00 -1.96 -11.64",
+        "727640 261212/2100 1008.70 947.50 -1.36 271.80 0.00 8.00",
+        "0.00 0.00 -2.66 -11.90'",
+    ]
+    table = _bufkit_surface_table(buf_file)
+    assert list(table) == ["261212/2000", "261212/2100"]
+    assert table["261212/2000"]["PRES"] == 948.0
+    assert table["261212/2000"]["T2MS"] == -1.96
+    assert np.isnan(table["261212/2000"]["P01M"])  # -9999 is missing
+    assert table["261212/2100"]["TD2M"] == -11.9  # a stray quote from the download is ignored
+    assert _bufkit_site_elevation(buf_file) == 502.0
+    assert _bufkit_surface_table(buf_file[:8]) == {}
+
+
 def test_non_rap_model_routes_to_model_backend(monkeypatch):
     calls = capture(monkeypatch, "fetch_model", {"backend": "model"})
     result = spy.get_model_data("era5", [44.58, -100.82], "2024", "08", "28", "18", dataset="era5", box_avg_size=0.25,
@@ -669,6 +698,23 @@ def test_live_bufkit_retrieval():
     assert_clean_profile(data)
     assert data["site_info"]["source"] == "BUFKIT FORECAST PROFILE"
     assert data["site_info"]["model"] == "GFS"
+
+
+@pytest.mark.network
+def test_live_bufkit_surface_level_goes_under_the_lowest_model_level(monkeypatch):
+    from sounderpy.data import bufkit_data
+
+    run = ("2026", "06", "15", "12")
+    data = spy.get_bufkit_data("hrrr", "OUN", 7, *run, hush=True)
+    monkeypatch.setattr(bufkit_data, "_bufkit_surface_table", lambda buf_file: {})
+    model_levels = spy.get_bufkit_data("hrrr", "OUN", 7, *run, hush=True)
+    assert_clean_profile(data)
+    assert len(data["p"]) == len(model_levels["p"]) + 1
+    assert data["p"][0] > data["p"][1] and data["z"][0] < data["z"][1]
+    assert 5 < (data["z"][1] - data["z"][0]).m < 30
+    assert data["u"][0] == data["u"][1] and data["v"][0] == data["v"][1]
+    for key in ("p", "z", "T", "Td", "u", "v", "omega"):
+        assert np.allclose(data[key][1:].m, model_levels[key].m)
 
 
 @pytest.mark.network

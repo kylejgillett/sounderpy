@@ -340,6 +340,15 @@ SREF and HiResW have also been discontinued, and aren't in the Iowa State archiv
    Interpretation should therefore consider the model, initialization time,
    forecast hour, and model resolution.
 
+.. note::
+   The levels of a BUFKIT sounding are model levels, and the lowest one is not at the ground: it is about
+   10 m up in the HRRR, RAP, and RRFS and about 20 m up in the NAM. Since SounderPy 3.3.1 the profile starts
+   with a surface level underneath, from the hourly surface table at the end of the BUFKIT file: the model's
+   surface pressure and 2 m temperature and dewpoint, at its terrain height, with the wind of the lowest model
+   level. This matters most for surface-based parcels and for lapse rates in the lowest few hundred meters.
+   GFS files already have a level at the ground, so only its temperature and dewpoint are replaced with the
+   2 m values.
+
 
 
 Example
