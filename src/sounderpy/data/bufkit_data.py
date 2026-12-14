@@ -41,8 +41,11 @@ from ..calc import *
 from . import ncep_bufr
 from ..utils import find_station
 
-# seconds to wait on the PSU / IEM BUFKIT servers before giving up (or trying NCEP NOMADS)
+# seconds to wait on the PSU / IEM BUFKIT servers before giving up...
 BUFKIT_TIMEOUT = 10
+# ...and for the models NCEP NOMADS can serve instead (HRRR, RAP, RRFS), where waiting on a server that
+# isn't answering only delays the backup
+BUFKIT_BACKUP_TIMEOUT = 3
 
 
 #######################
@@ -206,7 +209,7 @@ def fetch_bufkit(model, station, fcst_hour, run_year, run_month, run_day, run_ho
     # GET BUFKIT FILE
     # CONVERT LINES OF BYTES TO STRINGS
     try:
-        buf_file = urlopen(data_conn, timeout=BUFKIT_TIMEOUT)
+        buf_file = urlopen(data_conn, timeout=BUFKIT_BACKUP_TIMEOUT if model in ncep_bufr.NOMADS_MODELS else BUFKIT_TIMEOUT)
         buf_file = [str(line).replace("b'", "").replace("\\r\\n'", "") for line in buf_file]
     except (HTTPError, URLError, TimeoutError):
         if model not in ncep_bufr.NOMADS_MODELS:

@@ -79,6 +79,10 @@ def _choose_profile_stride(values, target_len=300):
 IGRA_URL = 'https://www.ncei.noaa.gov/pub/data/igra/data/'
 
 
+# times to ask the Wyoming archive (per station ID) while it answers 'server busy', 2 seconds apart
+WYOMING_TRIES = 4
+
+
 class IGRANoData(ValueError):
     '''IGRAv2 answered, but has no sounding for this station and time'''
 
@@ -306,8 +310,8 @@ def fetch_obs(station, year, month, day, hour, hush, clean_it):
         # why each ID failed: 'no data' when UW answered without a profile, otherwise the server problem
         failures = []
         for request_id in request_ids:
-            # try up to 10 times, UW often returns temporary 'server busy' errors
-            for i in range(1, 11):
+            # try a few times, UW often returns temporary 'server busy' errors
+            for i in range(1, WYOMING_TRIES + 1):
                 try:
                     df = WyomingUpperAir.request_data(request_time, request_id)
                     got_data = True
@@ -330,7 +334,7 @@ def fetch_obs(station, year, month, day, hour, hush, clean_it):
                     else:
                         failure = 'no data'
                     # UW's 'server busy' (503) spells last a few seconds; back-to-back retries all fail
-                    if i < 10:
+                    if i < WYOMING_TRIES:
                         time.sleep(2)
             if not got_data:
                 failures.append(failure)

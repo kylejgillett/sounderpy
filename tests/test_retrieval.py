@@ -318,13 +318,13 @@ def failing_wyoming(monkeypatch, responses):
     ({"72632": 502, "KDTX": "down"}, "is unavailable right now (HTTP 502, no response)"),
 ])
 def test_wyoming_failures_say_whether_the_data_or_the_archive_is_missing(monkeypatch, responses, message):
-    from sounderpy.data.obs_data import fetch_obs
+    from sounderpy.data.obs_data import WYOMING_TRIES, fetch_obs
 
     requested = failing_wyoming(monkeypatch, responses)
     with pytest.raises(ValueError, match=re.escape(message)):
         fetch_obs("DTX", "2024", "05", "21", "03", hush=True, clean_it=True)
-    # a 400/404 is final; a server problem is retried ten times
-    assert requested.count("72632") == (1 if responses["72632"] in (400, 404) else 10)
+    # a 400/404 is final; a server problem is retried WYOMING_TRIES times
+    assert requested.count("72632") == (1 if responses["72632"] in (400, 404) else WYOMING_TRIES)
 
 
 # -----------------------------------------------------------------------------
